@@ -87,8 +87,12 @@ fn load_config(args: &Args) -> Result<Config> {
     let mut cfg = match &args.config {
         Some(p) => Config::load(p)?,
         None => {
-            let p = PathBuf::from(config::DEFAULT_CONFIG_FILE);
-            if p.is_file() {
+            // ./jitmo-runtime.toml, else the one next to the exe (a packaged folder).
+            let here = PathBuf::from(config::DEFAULT_CONFIG_FILE);
+            let beside = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join(config::DEFAULT_CONFIG_FILE)));
+            if here.is_file() {
+                Config::load(&here)?
+            } else if let Some(p) = beside.filter(|p| p.is_file()) {
                 Config::load(&p)?
             } else {
                 warn!("no config file given and no ./{} found: using built-in defaults (no chains)", config::DEFAULT_CONFIG_FILE);

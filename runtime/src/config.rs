@@ -427,6 +427,9 @@ impl Config {
         for m in &mut self.models {
             fix(&mut m.path);
             fix(&mut m.llama_server);
+            if let Some(d) = m.llama_dir.as_mut() {
+                fix(d);
+            }
             if let Some(l) = m.log_file.as_mut() {
                 fix(l);
             }
