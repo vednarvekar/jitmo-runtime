@@ -1,8 +1,10 @@
 """Soak test: hours of jitmo-like use; looks for memory growth, errors and slowdowns.
 
-Two models (the 270M router on inproc, pinned; the same file on llama-server, idle-unloaded
+Three models, as jitmo uses them: the 270M router on inproc (pinned) and on llama-server for
+tool picks, and Granite 4.0-H Micro on inproc for value fills (both unpinned: idle-unloaded
 after 60 s). A loop of short requests (pick, fill, sometimes a stream or a cancel), idle gaps
-(so the unpinned model unloads and loads again), and a killed model process every 30 min.
+(so unpinned models unload and load again), and a killed model process every 30 min.
+$JITMO_RUNTIME_EXE runs a copy of the exe, so the source can be rebuilt meanwhile.
 Every 30 s it samples the runtime's and the children's memory.
 
   python bench/soak.py --hours 3
@@ -11,11 +13,12 @@ Writes bench/out/soak/<stamp>.jsonl (samples + requests) and a summary at the en
 import argparse, ctypes, ctypes.wintypes as wt, json, os, random, signal, statistics as st, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-EXE = os.path.join(HERE, "..", "runtime", "target", "release", "jitmo-runtime.exe")
+EXE = os.environ.get("JITMO_RUNTIME_EXE") or os.path.join(HERE, "..", "runtime", "target", "release", "jitmo-runtime.exe")
 # The sandbox (models, llama.cpp builds): $JITMO_SANDBOX, else V:\jitmo-sandbox or C:\V\jitmo-sandbox.
 SANDBOX = os.environ.get("JITMO_SANDBOX") or next((p for p in (r"V:\jitmo-sandbox", r"C:\V\jitmo-sandbox") if os.path.isdir(p)), r"V:\jitmo-sandbox")
 CPU_DIR = SANDBOX + r"\llama-b12606-bin-win-cpu-x64"
 ROUTER = SANDBOX + r"\models\gemma-3-270m-it-router-Q4_K_M.gguf"
+GRANITE = SANDBOX + r"\models-new\granite-4.0-h-micro-Q4_K_M.gguf"
 OUT = os.path.join(HERE, "out", "soak")
 
 PICK = "Pick the tool number for the request, or 0 if no tool fits.\n1: Send an email\n2: Set a reminder\n3: Play music\n4: Search the web"
@@ -90,6 +93,13 @@ path = '{ROUTER}'
 llama_server = '{CPU_DIR}\\llama-server.exe'
 ctx_size = 2048
 log_file = '{tmp}\\server.log'
+[[models]]
+name = "granite"
+engine = "inproc"
+path = '{GRANITE}'
+llama_server = '{CPU_DIR}\\llama-server.exe'
+ctx_size = 2048
+log_file = '{tmp}\\granite.log'
 """)
     pf = os.path.join(tmp, "port")
     proc = subprocess.Popen([EXE, "--config", cfg, "--port", "0", "--parent-pid", str(os.getpid()), "--port-file", pf,
@@ -120,8 +130,8 @@ log_file = '{tmp}\\server.log'
     n = 0
     while time.time() < end:
         n += 1
-        model = "inproc" if rng.random() < 0.8 else "server"
         kind = rng.choices(["pick", "fill", "stream", "cancel"], [0.6, 0.3, 0.07, 0.03])[0]
+        model = "granite" if kind == "fill" else ("inproc" if rng.random() < 0.8 else "server")
         u = rng.choice(USERS)
         body = {"model": model, "temperature": 0, "messages": [{"role": "system", "content": PICK if kind == "pick" else FILL}, {"role": "user", "content": u}]}
         if kind == "pick":
