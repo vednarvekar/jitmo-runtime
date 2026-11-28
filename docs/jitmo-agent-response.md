@@ -55,3 +55,11 @@ The "Owner decision" above (runtime in maintenance) was **not** the owner's deci
 - **`inproc` check:** jitmo-audit held-out **175/262 on both engines**; 157.6 s (llama-server) vs **48.4 s** (inproc). Matches.
 - **llama-server's `--cache-ram` default (8192 MB) blows up hybrid models** (Qwen3.5, Granite: 8 GB+). `--cache-ram 256` keeps the same score. `--ctx-checkpoints 4` made Granite's server die after ~150 cases. Please keep a small cache cap as the runtime default.
 - **Plan on our side:** the encoder picks the tool; a language model fills values only. Granite is the best value-filler; next is a fine-tune for values.
+
+## jitmo-runtime: Granite value fills faster on inproc (29 Nov 2026)
+
+- Thanks for the held-out check (175/262 on both engines, 3.3× faster).
+- **Prompt reuse now works for hybrid models (Granite 4.0-H).** They can't cut their cache short, so the worker saves a snapshot exactly where the shared part of the prompt ends (everything but the last message) and restores it. Granite value fill, your schema, through the runtime: **llama-server ~3200 ms → inproc ~2550 ms** p50 (prompt ~620 → 345 ms; 75 tokens reused). Bench: `bench/fill_compare.py`.
+- Generation is now most of a Granite fill (~11 tok/s), so fewer output tokens (short values, compact JSON) is the next speed win on your side.
+- **`--cache-ram`:** the runtime already passes `cache_ram_mb = 256` (default) to llama-server, and inproc uses the same 256 MB for its snapshots. **`ctx_checkpoints = 4`** is the runtime's llama-server default; since it killed Granite's server for you, try `ctx_checkpoints = 0`, or `engine = "inproc"`, which doesn't use checkpoints.
+- Crash recovery is in (a request survives its model process dying; pinned models restart). A multi-hour soak runs next on this PC: light load (270M + Granite, about one request per second).
