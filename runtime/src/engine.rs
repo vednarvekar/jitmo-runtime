@@ -95,6 +95,22 @@ struct Batch {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
+struct TokenData {
+    id: llama_token,
+    logit: f32,
+    p: f32,
+}
+
+#[repr(C)]
+struct TokenDataArray {
+    data: *mut TokenData,
+    size: usize,
+    selected: i64,
+    sorted: bool,
+}
+
+#[repr(C)]
 struct ChatMessage {
     role: *const c_char,
     content: *const c_char,
@@ -146,6 +162,10 @@ pub struct Lib {
     sampler_init_temp: unsafe extern "C" fn(f32) -> Ptr,
     sampler_init_dist: unsafe extern "C" fn(u32) -> Ptr,
     sampler_sample: unsafe extern "C" fn(Ptr, Ptr, i32) -> llama_token,
+    sampler_apply: unsafe extern "C" fn(Ptr, *mut TokenDataArray),
+    sampler_accept: unsafe extern "C" fn(Ptr, llama_token),
+    get_logits_ith: unsafe extern "C" fn(Ptr, i32) -> *mut f32,
+    vocab_n_tokens: unsafe extern "C" fn(Ptr) -> i32,
     sampler_free: unsafe extern "C" fn(Ptr),
     print_system_info: unsafe extern "C" fn() -> *const c_char,
     _ggml: Library,
@@ -216,6 +236,10 @@ impl Lib {
                 sampler_init_temp: sym!(llama, "llama_sampler_init_temp"),
                 sampler_init_dist: sym!(llama, "llama_sampler_init_dist"),
                 sampler_sample: sym!(llama, "llama_sampler_sample"),
+                sampler_apply: sym!(llama, "llama_sampler_apply"),
+                sampler_accept: sym!(llama, "llama_sampler_accept"),
+                get_logits_ith: sym!(llama, "llama_get_logits_ith"),
+                vocab_n_tokens: sym!(llama, "llama_vocab_n_tokens"),
                 sampler_free: sym!(llama, "llama_sampler_free"),
                 print_system_info: sym!(llama, "llama_print_system_info"),
                 _ggml: ggml,
@@ -621,19 +645,24 @@ impl Model {
         0
     }
 
-    fn sampler(&self, grammar: Option<&str>, s: &SamplerOpts) -> Result<Ptr> {
+    /// The sampling chain, and the grammar sampler on its own: the grammar is checked against
+    /// the token the chain picks first, and over the whole vocabulary only when that token is
+    /// not allowed (as llama-server does; 4x faster with Gemma's 262k vocabulary).
+    fn sampler(&self, grammar: Option<&str>, s: &SamplerOpts) -> Result<(Ptr, Option<Ptr>)> {
         // SAFETY: llama.cpp sampler API; the chain owns the samplers added to it.
         unsafe {
-            let chain = (self.lib.sampler_chain_init)((self.lib.sampler_chain_default_params)());
-            if let Some(g) = grammar {
-                let gs = CString::new(g)?;
-                let gr = (self.lib.sampler_init_grammar)(self.vocab, gs.as_ptr(), c"root".as_ptr());
-                if gr.is_null() {
-                    (self.lib.sampler_free)(chain);
-                    bail!("the grammar does not parse");
+            let gr = match grammar {
+                Some(g) => {
+                    let gs = CString::new(g)?;
+                    let gr = (self.lib.sampler_init_grammar)(self.vocab, gs.as_ptr(), c"root".as_ptr());
+                    if gr.is_null() {
+                        bail!("the grammar does not parse");
+                    }
+                    Some(gr)
                 }
-                (self.lib.sampler_chain_add)(chain, gr);
-            }
+                None => None,
+            };
+            let chain = (self.lib.sampler_chain_init)((self.lib.sampler_chain_default_params)());
             if s.temperature <= 0.0 {
                 (self.lib.sampler_chain_add)(chain, (self.lib.sampler_init_greedy)());
             } else {
@@ -649,8 +678,45 @@ impl Model {
                 (self.lib.sampler_chain_add)(chain, (self.lib.sampler_init_temp)(s.temperature));
                 (self.lib.sampler_chain_add)(chain, (self.lib.sampler_init_dist)(s.seed));
             }
-            Ok(chain)
+            Ok((chain, gr))
         }
+    }
+
+    /// Pick the next token: the chain first, then the grammar check (see `sampler`).
+    ///
+    /// # Safety
+    /// `chain` and `grammar` are live samplers of this model; the context has logits for its
+    /// last token.
+    unsafe fn sample(&self, chain: Ptr, grammar: Option<Ptr>, buf: &mut Vec<TokenData>) -> llama_token {
+        let n = (self.lib.vocab_n_tokens)(self.vocab).max(0) as usize;
+        let logits = std::slice::from_raw_parts((self.lib.get_logits_ith)(self.ctx, -1), n);
+        let fill = |buf: &mut Vec<TokenData>| {
+            buf.clear();
+            buf.extend(logits.iter().enumerate().map(|(i, &l)| TokenData { id: i as llama_token, logit: l, p: 0.0 }));
+        };
+        let pick = |buf: &mut Vec<TokenData>, smpls: &[Ptr]| -> llama_token {
+            let mut arr = TokenDataArray { data: buf.as_mut_ptr(), size: buf.len(), selected: -1, sorted: false };
+            for &s in smpls {
+                (self.lib.sampler_apply)(s, &mut arr);
+            }
+            let k = if arr.selected >= 0 { arr.selected as usize } else { 0 };
+            (*arr.data.add(k)).id
+        };
+        fill(buf);
+        let mut t = pick(buf, &[chain]);
+        if let Some(g) = grammar {
+            let mut one = TokenData { id: t, logit: 1.0, p: 0.0 };
+            let mut arr = TokenDataArray { data: &mut one, size: 1, selected: -1, sorted: false };
+            (self.lib.sampler_apply)(g, &mut arr);
+            if !(*arr.data).logit.is_finite() {
+                // Not allowed: let the grammar filter the whole vocabulary, then pick again.
+                fill(buf);
+                t = pick(buf, &[g, chain]);
+            }
+            (self.lib.sampler_accept)(g, t);
+        }
+        (self.lib.sampler_accept)(chain, t);
+        t
     }
 
     /// Generate from a formatted prompt. The KV cache of the shared prefix with the previous
@@ -682,15 +748,17 @@ impl Model {
             self.save_live();
         }
         let keep = self.trim_cache(common);
-        let chain = self.sampler(grammar, s)?;
+        let (chain, gram) = self.sampler(grammar, s)?;
         struct FreeOnDrop(&'static Lib, Ptr);
         impl Drop for FreeOnDrop {
             fn drop(&mut self) {
-                // SAFETY: the chain is freed once.
+                // SAFETY: each sampler is freed once.
                 unsafe { (self.0.sampler_free)(self.1) }
             }
         }
         let _free = FreeOnDrop(self.lib, chain);
+        let _free_g = gram.map(|g| FreeOnDrop(self.lib, g));
+        let mut cand: Vec<TokenData> = Vec::new();
 
         let t0 = Instant::now();
         let mut rest = toks[keep..].to_vec();
@@ -739,7 +807,7 @@ impl Model {
                 break Finish::Length;
             }
             // SAFETY: valid sampler chain and context.
-            let mut t = unsafe { (self.lib.sampler_sample)(chain, self.ctx, -1) };
+            let mut t = unsafe { self.sample(chain, gram, &mut cand) };
             // SAFETY: valid vocab.
             if unsafe { (self.lib.vocab_is_eog)(self.vocab, t) } {
                 break Finish::Stop;

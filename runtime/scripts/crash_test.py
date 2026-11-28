@@ -108,9 +108,13 @@ log_file = '{tmp}\\{name}.log'
         # 2. Pinned model killed while idle: the watchdog starts it again.
         _, pid = wait_state(base, name, "loaded", 5)
         kill(pid)
-        st2, pid2 = wait_state(base, name, "loaded", 30)
-        time.sleep(0.5)
-        st2, pid2 = wait_state(base, name, "loaded", 30)
+        # Wait for a new process: right after the kill the state can still read "loaded" with
+        # the old pid until the watchdog's next check.
+        t0 = time.time()
+        st2, pid2 = model_info(base, name)[:2]
+        while time.time() - t0 < 60 and not (st2 == "loaded" and pid2 and pid2 != pid):
+            time.sleep(0.3)
+            st2, pid2 = model_info(base, name)[:2]
         check(f"{name}: pinned model killed while idle -> restarted", st2 == "loaded" and pid2 and pid2 != pid, f"{st2}, pid {pid} -> {pid2}")
 
     # 3. Crash loop (inproc): crashes 2..4 within 5 min -> after the 3rd counted crash, no restart.
