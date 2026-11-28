@@ -379,6 +379,9 @@ pub struct Model {
     /// LoRA scales the live KV cache was computed with (one per adapter).
     lora: Vec<f32>,
     saved: Vec<Saved>,
+    /// False once cutting the KV cache short failed (hybrid/recurrent models can't): then a
+    /// live cache that would need cutting is worth nothing, and exact snapshots are used.
+    trim_ok: bool,
     cache_bytes: usize,
 }
 
@@ -474,7 +477,7 @@ impl Model {
                 adapters.push(ad);
             }
             let lora = vec![0.0; adapters.len()];
-            let mut m = Model { lib, model, ctx, vocab, template, n_ctx, cached: Vec::new(), threads: o.threads, adapters, lora: Vec::new(), saved: Vec::new(), cache_bytes: o.cache_bytes };
+            let mut m = Model { lib, model, ctx, vocab, template, n_ctx, cached: Vec::new(), threads: o.threads, adapters, lora: Vec::new(), saved: Vec::new(), trim_ok: true, cache_bytes: o.cache_bytes };
             m.apply_lora(&lora)?;
             Ok(m)
         }
@@ -501,7 +504,9 @@ impl Model {
                 bail!("cannot set the LoRA adapters ({rc})");
             }
         }
-        self.save_live();
+        if self.trim_ok {
+            self.save_live(); // a full state is only reusable if it can be cut short
+        }
         self.trim_cache(0);
         self.lora = scales.to_vec();
         Ok(())
@@ -542,18 +547,26 @@ impl Model {
     fn best_prefix(&mut self, toks: &[llama_token]) -> usize {
         let common = |a: &[llama_token]| a.iter().zip(toks).take_while(|(x, y)| x == y).count();
         let live = common(&self.cached);
+        // A live cache that must be cut short is useless if this model can't cut it.
+        let live = if !self.trim_ok && live < self.cached.len() { 0 } else { live };
         let best = self
             .saved
             .iter()
             .enumerate()
             .filter(|(_, s)| s.lora == self.lora)
-            .map(|(k, s)| (k, common(&s.tokens)))
-            .max_by_key(|&(_, c)| c);
+            .map(|(k, s)| (k, common(&s.tokens), s.tokens.len()))
+            // Can't cut: only snapshots that are an exact prefix of the prompt.
+            .filter(|&(_, c, len)| self.trim_ok || c == len)
+            // Longest shared prefix; on a tie the shortest state (least to cut).
+            .max_by_key(|&(_, c, len)| (c, std::cmp::Reverse(len)))
+            .map(|(k, c, _)| (k, c));
         let Some((k, c)) = best else { return live };
         if c <= live + 8 {
             return live;
         }
-        self.save_live();
+        if self.trim_ok {
+            self.save_live(); // a full state is only reusable if it can be cut short
+        }
         // The save may have evicted entries: find the chosen one again by its tokens.
         let want = self.saved[k.min(self.saved.len().saturating_sub(1))].tokens.clone();
         let Some(k) = self.saved.iter().position(|s| s.tokens == want && s.lora == self.lora) else { return live };
@@ -591,6 +604,11 @@ impl Model {
 
     /// Format (role, content) messages with the model's built-in chat template.
     pub fn apply_template(&self, msgs: &[(String, String)]) -> Result<String> {
+        self.apply_template_ext(msgs, true)
+    }
+
+    /// `add_assistant` = end with the start of the assistant's turn (false for a prefix).
+    pub fn apply_template_ext(&self, msgs: &[(String, String)], add_assistant: bool) -> Result<String> {
         let tmpl = self.template.as_ref().ok_or_else(|| anyhow!("the model has no chat template"))?;
         let owned: Vec<(CString, CString)> =
             msgs.iter().map(|(r, c)| Ok((CString::new(r.as_str())?, CString::new(c.as_str())?))).collect::<Result<_>>()?;
@@ -598,7 +616,7 @@ impl Model {
         let mut buf = vec![0u8; 2 * msgs.iter().map(|m| m.1.len() + m.0.len()).sum::<usize>() + 512];
         for _ in 0..2 {
             // SAFETY: buffer and messages are valid for the call.
-            let n = unsafe { (self.lib.chat_apply_template)(tmpl.as_ptr(), chat.as_ptr(), chat.len(), true, buf.as_mut_ptr() as *mut c_char, buf.len() as i32) };
+            let n = unsafe { (self.lib.chat_apply_template)(tmpl.as_ptr(), chat.as_ptr(), chat.len(), add_assistant, buf.as_mut_ptr() as *mut c_char, buf.len() as i32) };
             if n < 0 {
                 bail!("the model's chat template is not one llama_chat_apply_template knows");
             }
@@ -635,9 +653,12 @@ impl Model {
         // SAFETY: valid context and its memory.
         unsafe {
             let mem = (self.lib.get_memory)(self.ctx);
-            if keep > 0 && (self.lib.memory_seq_rm)(mem, 0, keep as i32, -1) {
+            if keep > 0 && (keep >= self.cached.len() || (self.lib.memory_seq_rm)(mem, 0, keep as i32, -1)) {
                 self.cached.truncate(keep);
                 return keep;
+            }
+            if keep > 0 {
+                self.trim_ok = false;
             }
             (self.lib.memory_clear)(mem, true);
         }
@@ -727,6 +748,11 @@ impl Model {
     pub fn generate(
         &mut self,
         prompt: &str,
+        // The part of the prompt that repeats across requests (everything but the last
+        // message). Its KV state is saved as a snapshot, so the next request with the same
+        // prefix restores it exactly: no cache trimming, which hybrid/recurrent models
+        // (Granite 4.0-H) can't do.
+        prefix: Option<&str>,
         max_tokens: usize,
         grammar: Option<&str>,
         s: &SamplerOpts,
@@ -745,9 +771,19 @@ impl Model {
         // least the last prompt token (for its logits).
         let common = self.best_prefix(&toks).min(toks.len() - 1);
         if common < self.cached.len() {
-            self.save_live();
+            if self.trim_ok {
+                self.save_live(); // a full state is only reusable if it can be cut short
+            }
         }
         let keep = self.trim_cache(common);
+        let boundary = match prefix {
+            Some(p) => {
+                let pt = self.tokenize(p)?;
+                let c = pt.iter().zip(&toks).take_while(|(a, b)| a == b).count();
+                (c == pt.len() && c >= 32 && c > keep && c < toks.len()).then_some(c)
+            }
+            None => None,
+        };
         let (chain, gram) = self.sampler(grammar, s)?;
         struct FreeOnDrop(&'static Lib, Ptr);
         impl Drop for FreeOnDrop {
@@ -770,8 +806,23 @@ impl Model {
         }
         let chunk_len = p0.prompt_chunk.unwrap_or(2048).clamp(16, 2048);
         let mut paused = Duration::ZERO;
-        let n_chunks = rest.len().div_ceil(chunk_len);
-        for (k, chunk) in rest.chunks_mut(chunk_len).enumerate() {
+        // Chunks end at the prefix boundary too, so its state can be saved there.
+        let mut cuts = Vec::new();
+        let mut at = 0;
+        while at < rest.len() {
+            let mut end = (at + chunk_len).min(rest.len());
+            if let Some(b) = boundary {
+                let b = b - keep;
+                if at < b && b < end {
+                    end = b;
+                }
+            }
+            cuts.push((at, end));
+            at = end;
+        }
+        let n_chunks = cuts.len();
+        for (k, &(from, to)) in cuts.iter().enumerate() {
+            let chunk = &mut rest[from..to];
             let step = Instant::now();
             // SAFETY: our own context and token buffer.
             let rc = unsafe { (self.lib.decode)(self.ctx, (self.lib.batch_get_one)(chunk.as_mut_ptr(), chunk.len() as i32)) };
@@ -780,6 +831,9 @@ impl Model {
                 bail!("reading the prompt failed ({rc})");
             }
             self.cached.extend_from_slice(chunk);
+            if boundary == Some(self.cached.len()) {
+                self.save_live();
+            }
             if k + 1 < n_chunks {
                 if cancel.load(std::sync::atomic::Ordering::SeqCst) {
                     break;
@@ -904,7 +958,7 @@ pub fn run_test(args: &[String]) -> Result<()> {
             m.trim_cache(0); // time the whole prompt each run
         }
         let mut text = String::new();
-        let g = m.generate(&formatted, max, grammar.as_deref(), &greedy, &[], &never, |p| {
+        let g = m.generate(&formatted, None, max, grammar.as_deref(), &greedy, &[], &never, |p| {
             text.push_str(p);
             Step::Continue
         }, |_, _| Pace { pause: Duration::from_millis(pause_ms), threads: None, prompt_chunk: None })?;

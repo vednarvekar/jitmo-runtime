@@ -187,10 +187,13 @@ fn engine_thread(mut model: Model, jobs: mpsc::Receiver<Job>, pace: Arc<PaceCtl>
                 continue;
             }
         };
+        // Everything but the last message repeats across requests (system prompt, history).
+        let prefix = if job.messages.len() >= 2 { model.apply_template_ext(&job.messages[..job.messages.len() - 1], false).ok() } else { None };
         let mut filter = StopFilter { stop: job.stop.clone(), full: String::new(), sent: 0 };
         let tx = job.events.clone();
         let r = model.generate(
             &prompt,
+            prefix.as_deref(),
             job.max_tokens,
             job.grammar.as_deref(),
             &job.sampler,
