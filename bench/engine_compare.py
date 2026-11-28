@@ -11,8 +11,10 @@ import argparse, json, os, re, statistics as st, subprocess, sys, tempfile, thre
 HERE = os.path.dirname(os.path.abspath(__file__))
 EXE = os.path.join(HERE, "..", "runtime", "target", "release", "jitmo-runtime.exe")
 PROBE = os.path.join(HERE, "target", "release", "probe.exe")
-CPU = r"V:\jitmo-sandbox\llama-b12606-bin-win-cpu-x64"
-VK = r"V:\jitmo-sandbox\downloads\vulkan-b12606\bin"
+# The sandbox (models, llama.cpp builds): $JITMO_SANDBOX, else V:\jitmo-sandbox or C:\V\jitmo-sandbox.
+SANDBOX = os.environ.get("JITMO_SANDBOX") or next((p for p in (r"V:\jitmo-sandbox", r"C:\V\jitmo-sandbox") if os.path.isdir(p)), r"V:\jitmo-sandbox")
+CPU = SANDBOX + r"\llama-b12606-bin-win-cpu-x64"
+VK = SANDBOX + r"\downloads\vulkan-b12606\bin"
 OUT = os.path.join(HERE, "out", "engine_compare")
 
 PICK_SYS = "Pick the tool number for the request, or 0 if no tool fits.\n" + "\n".join(

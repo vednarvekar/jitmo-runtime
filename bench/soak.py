@@ -12,8 +12,10 @@ import argparse, ctypes, ctypes.wintypes as wt, json, os, random, signal, statis
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 EXE = os.path.join(HERE, "..", "runtime", "target", "release", "jitmo-runtime.exe")
-CPU_DIR = r"V:\jitmo-sandbox\llama-b12606-bin-win-cpu-x64"
-ROUTER = r"V:\jitmo-sandbox\models\gemma-3-270m-it-router-Q4_K_M.gguf"
+# The sandbox (models, llama.cpp builds): $JITMO_SANDBOX, else V:\jitmo-sandbox or C:\V\jitmo-sandbox.
+SANDBOX = os.environ.get("JITMO_SANDBOX") or next((p for p in (r"V:\jitmo-sandbox", r"C:\V\jitmo-sandbox") if os.path.isdir(p)), r"V:\jitmo-sandbox")
+CPU_DIR = SANDBOX + r"\llama-b12606-bin-win-cpu-x64"
+ROUTER = SANDBOX + r"\models\gemma-3-270m-it-router-Q4_K_M.gguf"
 OUT = os.path.join(HERE, "out", "soak")
 
 PICK = "Pick the tool number for the request, or 0 if no tool fits.\n1: Send an email\n2: Set a reminder\n3: Play music\n4: Search the web"

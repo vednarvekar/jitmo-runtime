@@ -11,11 +11,13 @@ import json, os, subprocess, sys, tempfile, threading, time, urllib.error, urlli
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 EXE = os.path.join(HERE, "..", "target", "release", "jitmo-runtime.exe")
-CPU_DIR = r"V:\jitmo-sandbox\llama-b12606-bin-win-cpu-x64"
-VK_DIR = r"V:\jitmo-sandbox\downloads\vulkan-b12606\bin"
-ROUTER = r"V:\jitmo-sandbox\models\gemma-3-270m-it-router-Q4_K_M.gguf"
-GEMMA = r"V:\jitmo-sandbox\models\gemma-3-270m-it-Q4_K_M.gguf"
-ADAPTER = r"V:\jitmo-sandbox\adapters\router-synthetic-r1.gguf"
+# The sandbox (models, llama.cpp builds): $JITMO_SANDBOX, else V:\jitmo-sandbox or C:\V\jitmo-sandbox.
+SANDBOX = os.environ.get("JITMO_SANDBOX") or next((p for p in (r"V:\jitmo-sandbox", r"C:\V\jitmo-sandbox") if os.path.isdir(p)), r"V:\jitmo-sandbox")
+CPU_DIR = SANDBOX + r"\llama-b12606-bin-win-cpu-x64"
+VK_DIR = SANDBOX + r"\downloads\vulkan-b12606\bin"
+ROUTER = SANDBOX + r"\models\gemma-3-270m-it-router-Q4_K_M.gguf"
+GEMMA = SANDBOX + r"\models\gemma-3-270m-it-Q4_K_M.gguf"
+ADAPTER = SANDBOX + r"\adapters\router-synthetic-r1.gguf"
 failed = 0
 
 
