@@ -564,11 +564,15 @@ impl Model {
         if c <= live + 8 {
             return live;
         }
+        // Remember the chosen state by its tokens BEFORE saving the live one: the save may evict
+        // entries and shift the indexes, and `saved[k]` would then be another request's state,
+        // restored as if `c` of its tokens matched this prompt (the model then answers an
+        // earlier request).
+        let want = self.saved[k].tokens.clone();
         if self.trim_ok {
             self.save_live(); // a full state is only reusable if it can be cut short
         }
         // The save may have evicted entries: find the chosen one again by its tokens.
-        let want = self.saved[k.min(self.saved.len().saturating_sub(1))].tokens.clone();
         let Some(k) = self.saved.iter().position(|s| s.tokens == want && s.lora == self.lora) else { return live };
         // SAFETY: valid context and memory; data from llama_state_seq_get_data on this model.
         let ok = unsafe {
